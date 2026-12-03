@@ -164,6 +164,7 @@ main { padding-top: 0.5rem; }
 
 .item .desc {
   font-size: 0.95rem;
+  font-weight: 500;
   line-height: 1.4;
   color: var(--ink);
   margin-top: 0.4rem;
