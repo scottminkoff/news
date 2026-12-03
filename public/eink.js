@@ -1,10 +1,77 @@
-// E-ink "All" feed: fetch every tier, dedupe + cluster the same story
-// across sources (same logic as the main app), render one high-contrast
-// chronological column. No timers, no animations — rendered once per load.
+// E-ink feed: fetch every tier, dedupe + cluster the same story across
+// sources (same logic as the main app), render one high-contrast
+// chronological column. A feed selector narrows to one section (default
+// All). No timers, no animations — rendered once per load/selection.
 
 const TIERS = ['national', 'state', 'local', 'opinion', 'israel', 'foreign'];
+const FEEDS = [
+  { id: 'all',      label: 'All' },
+  { id: 'national', label: 'National' },
+  { id: 'state',    label: 'NY State' },
+  { id: 'local',    label: 'Hudson Valley' },
+  { id: 'opinion',  label: 'Opinion' },
+  { id: 'israel',   label: 'Israel' },
+  { id: 'foreign',  label: 'Foreign' },
+];
 const MAX_ITEMS = 200;
 const SUMMARIES_KEY = 'news.eink.summaries';
+const FEED_KEY = 'news.eink.feed';
+
+// --- source colors (ported from app.js), kept subtle for color e-ink ---
+const SOURCE_COLORS = {
+  'NYT':                  { bg: '#544F4F', text: '#FFFFFF' },
+  'New Yorker':           { bg: '#FFFFFF', text: '#000000' },
+  'Axios':                { bg: '#4F69DB', text: '#FFFFFF' },
+  'TPM':                  { bg: '#961515', text: '#FFFFFF' },
+  'Politico':             { bg: '#d71920', text: '#FFFFFF' },
+  'Times Union':          { bg: '#53bce3', text: '#000000' },
+  'Hudson Valley One':    { bg: '#ff6600', text: '#FFFFFF' },
+  'Mid Hudson News':      { bg: '#96D982', text: '#000000' },
+  'City & State':         { bg: '#005aab', text: '#FFCABA' },
+  'NY State of Politics': { bg: '#9C14C9', text: '#FFFFFF' },
+  'The Atlantic':         { bg: '#FFFFFF', text: '#e7131a' },
+  'Daily Freeman':        { bg: '#fafafa', text: '#000000' },
+  'Times of Israel':      { bg: '#0e4f97', text: '#FFFFFF' },
+  'The Forward':          { bg: '#da9e0a', text: '#FFFFFF' },
+  'Tablet':               { bg: '#E24B02', text: '#FFFFFF' },
+  'NYT World':            { bg: '#544F4F', text: '#FFFFFF' },
+  'WSJ World':            { bg: '#FFE6BD', text: '#000000' },
+  'Jonah Goldberg':       { bg: '#f4efeb', text: '#d1221f' },
+  'Boiling Frogs':        { bg: '#f4efeb', text: '#d1221f' },
+  'Jamelle Bouie':        { bg: '#544F4F', text: '#FFFFFF' },
+  'David French':         { bg: '#544F4F', text: '#FFFFFF' },
+  'NYT Sunday Opinion':   { bg: '#544F4F', text: '#FFFFFF' },
+  'The Browser':          { bg: '#FFF1DB', text: '#6B4B07' },
+  'Jonathan V. Last':     { bg: '#000000', text: '#d0021b' },
+  'Strength in Numbers':  { bg: '#121D64', text: '#FFFFFF' },
+};
+
+function pickTextColor(hex) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? '#000' : '#fff';
+}
+
+function hashSourceColor(name) {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
+  const r = 0x80 + (Math.abs(h)       % 0x60);
+  const g = 0x80 + (Math.abs(h >> 8)  % 0x60);
+  const b = 0x80 + (Math.abs(h >> 16) % 0x60);
+  return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+}
+
+function sourceChip(name) {
+  const span = document.createElement('span');
+  span.className = 'chip';
+  span.textContent = name;
+  const curated = SOURCE_COLORS[name];
+  const bg = curated?.bg || hashSourceColor(name);
+  span.style.background = bg;
+  span.style.color = curated?.text || pickTextColor(bg);
+  return span;
+}
 
 // --- cross-source story clustering (ported from app.js) ---
 const CLUSTER_SIMILARITY = 0.6;
@@ -175,6 +242,10 @@ function safeUrl(url) {
 const feedEl = document.getElementById('feed');
 const updatedEl = document.getElementById('updated');
 
+let loaded = [];                 // tier data aligned to TIERS
+let currentFeed = FEEDS.some(f => f.id === localStorage.getItem(FEED_KEY))
+  ? localStorage.getItem(FEED_KEY) : 'all';
+
 function renderCard(item) {
   const href = safeUrl(item.link);
   const a = document.createElement('a');
@@ -189,13 +260,20 @@ function renderCard(item) {
 
   const meta = document.createElement('div');
   meta.className = 'meta';
-  const src = document.createElement('span');
-  src.className = 'src';
-  const sources = [item.source, ...(item.clusterSources || [])].filter(Boolean);
-  src.textContent = sources.join(' · ');
-  meta.appendChild(src);
+  if (item.source) meta.appendChild(sourceChip(item.source));
+  if (item.clusterSources && item.clusterSources.length) {
+    const also = document.createElement('span');
+    also.className = 'also';
+    also.textContent = '+ ' + item.clusterSources.join(', ');
+    meta.appendChild(also);
+  }
   const ago = timeLabel(item.pubDate);
-  if (ago) meta.appendChild(document.createTextNode('  ·  ' + ago));
+  if (ago) {
+    const t = document.createElement('span');
+    t.className = 'time';
+    t.textContent = ago;
+    meta.appendChild(t);
+  }
   a.appendChild(meta);
 
   if (item.description) {
@@ -207,26 +285,33 @@ function renderCard(item) {
   return a;
 }
 
-function render(agg) {
+function datasetForFeed() {
+  if (currentFeed === 'all') return loaded;
+  const idx = TIERS.indexOf(currentFeed);
+  return idx >= 0 ? [loaded[idx]] : loaded;
+}
+
+function render() {
+  const agg = aggregate(datasetForFeed());
   feedEl.innerHTML = '';
   if (!agg.items.length) {
     feedEl.innerHTML = '<p class="status">No items.</p>';
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  let lastBucket = null;
-  for (const item of agg.items) {
-    const bucket = bucketOf(item.pubDate);
-    if (bucket !== lastBucket) {
-      const div = document.createElement('div');
-      div.className = 'day-divider';
-      div.textContent = BUCKET_LABELS[bucket];
-      frag.appendChild(div);
-      lastBucket = bucket;
+  } else {
+    const frag = document.createDocumentFragment();
+    let lastBucket = null;
+    for (const item of agg.items) {
+      const bucket = bucketOf(item.pubDate);
+      if (bucket !== lastBucket) {
+        const div = document.createElement('div');
+        div.className = 'day-divider';
+        div.textContent = BUCKET_LABELS[bucket];
+        frag.appendChild(div);
+        lastBucket = bucket;
+      }
+      frag.appendChild(renderCard(item));
     }
-    frag.appendChild(renderCard(item));
+    feedEl.appendChild(frag);
   }
-  feedEl.appendChild(frag);
 
   if (agg.latest) {
     const d = new Date(agg.latest);
@@ -242,12 +327,34 @@ async function load() {
   const btn = document.getElementById('refresh');
   btn.disabled = true;
   feedEl.innerHTML = '<p class="status">Loading…</p>';
-  const tiersData = await Promise.all(TIERS.map(loadTier));
-  render(aggregate(tiersData));
+  loaded = await Promise.all(TIERS.map(loadTier));
+  render();
   btn.disabled = false;
 }
 
 // --- controls ---
+
+const feedsNav = document.getElementById('feeds');
+function buildFeedButtons() {
+  feedsNav.innerHTML = '';
+  for (const f of FEEDS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = f.label;
+    btn.setAttribute('aria-pressed', String(f.id === currentFeed));
+    btn.addEventListener('click', () => {
+      if (currentFeed === f.id) return;
+      currentFeed = f.id;
+      localStorage.setItem(FEED_KEY, currentFeed);
+      for (const b of feedsNav.children) b.setAttribute('aria-pressed', 'false');
+      btn.setAttribute('aria-pressed', 'true');
+      if (loaded.length) render();
+      window.scrollTo(0, 0);
+    });
+    feedsNav.appendChild(btn);
+  }
+}
+buildFeedButtons();
 
 document.getElementById('refresh').addEventListener('click', load);
 
